@@ -218,7 +218,8 @@ def validate(mod_root: Path, report_path: Path | None = None, verbose: bool = Fa
             errors.append(f"event references undefined scripted trigger: {name}")
 
     # Force-add and force-remove targets must be in the report catalogues.
-    add_ids = {e["id"] for e in report.get("add_entries", [])}
+    add_rows = report.get("add_entries", [])
+    add_ids = {e["id"] for e in add_rows}
     remove_rows = report.get("remove_entries", [])
     remove_ids = {e["id"] for e in remove_rows}
     if len(remove_ids) != len(remove_rows):
@@ -229,16 +230,20 @@ def validate(mod_root: Path, report_path: Path | None = None, verbose: bool = Fa
     for cid in FORCE_REM_RE.findall(texts["remove_events"]):
         if cid not in remove_ids:
             errors.append(f"force_remove_civic target is not in remove catalogue: {cid}")
-    if len(add_ids) != len(report.get("add_entries", [])):
-        errors.append("duplicate ids in add_entries report")
-
-    # Every add trigger has the anti-duplicate clause and belongs to exactly one report entry.
+    # Each add trigger belongs to exactly one report entry.  Multiple report
+    # entries may share the same civic ID (one per source mod); their triggers
+    # must still be unique because each carries its own condition set.
     add_trigger_names = {n for n in trigger_names if n.startswith("cm_bureau_add_civic_")}
-    expected_add_triggers = {f"cm_bureau_add_civic_{cid}" for cid in add_ids}
+    expected_add_triggers = {e.get("trigger") for e in add_rows if e.get("trigger")}
+    if len(expected_add_triggers) != len(add_rows):
+        errors.append("duplicate or missing trigger names in add_entries report")
     if add_trigger_names != expected_add_triggers:
         errors.append(f"add trigger/report mismatch: extra={sorted(add_trigger_names-expected_add_triggers)[:5]} missing={sorted(expected_add_triggers-add_trigger_names)[:5]}")
-    for n in add_trigger_names:
-        cid = n[len("cm_bureau_add_civic_"):]
+    for row in add_rows:
+        n = row.get("trigger", "")
+        cid = row.get("id", "")
+        if n != f"cm_bureau_add_civic_s{row.get('source_idx')}_{cid}":
+            errors.append(f"add trigger name does not match source version: {n}")
         body = trigger_bodies.get(n, "")
         if not re.search(r"NOT\s*=\s*\{\s*has_civic\s*=\s*" + re.escape(cid) + r"\s*\}", body, re.S):
             errors.append(f"add trigger lacks NOT has_civic anti-duplicate guard: {n}")
@@ -260,7 +265,7 @@ def validate(mod_root: Path, report_path: Path | None = None, verbose: bool = Fa
         errors.append(f"report event count mismatch: report={counts.get('generated_events')} actual={len(event_ids)}")
     if counts.get("generated_scripted_triggers") != len(trigger_names):
         errors.append(f"report trigger count mismatch: report={counts.get('generated_scripted_triggers')} actual={len(trigger_names)}")
-    if counts.get("add_menu_entries") != len(add_ids):
+    if counts.get("add_menu_entries") != len(add_rows):
         errors.append("report add entry count mismatch")
 
     # Localisation values should not contain unresolved generator variables and

@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generate the data for Civic Manager from the current Stellaris playset.
 
-The generated mod never hard-codes a save game or a current civic list.  It
-scans every enabled civic source and uses the earliest original definition of
-each civic ID for its rules, description and source attribution.  Later
-overrides (patches, translation mods, local forks) are ignored.  It compiles
-each civic's government rules into runtime scripted triggers and writes two
-decision-driven, source-paged menus.
+The generated mod never hard-codes a save game or a current civic list.  Each
+enabled public (Workshop) source mod contributes its own version of every civic
+it defines; the same civic ID may therefore have several source versions with
+different conditions.  Each version uses its source's own rules, condition set
+and localisation.  Local non-Workshop sources are excluded by default.  The
+generator writes a single removal entry per civic ID, driven by the first
+source version, and two decision-driven, source-paged menus.
 
 Run this again after enabling/disabling mods or after a source mod changes its
 civic definitions.  See README.md in the mod root for usage and limitations.
@@ -154,7 +155,13 @@ def mod_field(fields: dict[str, Any], key: str, default: str = "") -> str:
     return f.value if f is not None else default
 
 
-def load_sources(docs_root: Path, game_dir: Path) -> tuple[list[dict], int, list[str]]:
+def is_workshop_source(path: str) -> bool:
+    """True for Steam Workshop sources, false for local/hand-installed mods."""
+    normalized = path.replace("\\", "/").lower().rstrip("/") + "/"
+    return "/steamapps/workshop/content/" in normalized
+
+
+def load_sources(docs_root: Path, game_dir: Path, include_local: bool = False) -> tuple[list[dict], int, list[str], list[str]]:
     dlc_load = docs_root / "dlc_load.json"
     data = json.loads(read_text(str(dlc_load)))
     enabled = data.get("enabled_mods", [])
@@ -173,6 +180,7 @@ def load_sources(docs_root: Path, game_dir: Path) -> tuple[list[dict], int, list
     }]
     warnings: list[str] = []
     skipped_self = 0
+    excluded_local: list[str] = []
     for order, rel_mod in enumerate(enabled):
         mod_file = docs_root / rel_mod
         if not mod_file.is_file():
@@ -184,6 +192,9 @@ def load_sources(docs_root: Path, game_dir: Path) -> tuple[list[dict], int, list
             raise ValueError(f"descriptor lacks name or path: {mod_file}")
         if os.path.normcase(os.path.normpath(path)) == our_root:
             skipped_self += 1
+            continue
+        if not include_local and not is_workshop_source(path):
+            excluded_local.append(name)
             continue
         deps: list[str] = []
         dep_field = fields.get("dependencies")
@@ -215,25 +226,34 @@ def load_sources(docs_root: Path, game_dir: Path) -> tuple[list[dict], int, list
                 src["missing_dependencies"].append(dep)
     if skipped_self:
         warnings.append(f"当前 dlc_load 已启用本 mod；生成时已跳过自身（{skipped_self} 项），避免自引用。")
-    return sources, len(enabled), warnings
+    if excluded_local:
+        warnings.append(
+            "默认排除非 Workshop 本地来源（不会进入定义、文本、菜单或统计）："
+            + "、".join(excluded_local)
+        )
+    return sources, len(enabled), warnings, excluded_local
 
 
-def scan_definitions(sources: list[dict]) -> tuple[dict[str, dict], set[str]]:
-    """Keep the FIRST definition of each civic ID, not the last override.
+def scan_definition_versions(sources: list[dict]) -> tuple[list[dict], dict[str, dict]]:
+    """Return one definition per (source mod, civic ID) plus each ID's first definition.
 
-    The civic's rules, conditions and source attribution all come from the
-    original defining source.  Later compatibility patches, balance overrides
-    and local forks are recorded as ignored redefinitions.
+    Different mods defining the same civic ID are intentionally retained as
+    separate versions so their different add conditions can all be offered.
+    If one mod defines the same ID twice, the last definition within that mod is
+    used.  The ``original`` map keeps the first occurrence of every ID, which is
+    used for the single removal entry per ID.
     """
+    versions: list[dict] = []
     original: dict[str, dict] = {}
-    overridden: set[str] = set()
     occurrences = 0
     files_scanned = 0
+    same_source_duplicates = 0
     t0 = time.time()
     for src in sources:
         common = os.path.join(src["path"], "common")
         if not os.path.isdir(common):
             continue
+        source_versions: dict[str, dict] = {}
         for dp, dn, fns in os.walk(common):
             dn.sort()
             for fn in sorted(fns):
@@ -257,10 +277,7 @@ def scan_definitions(sources: list[dict]) -> tuple[dict[str, dict], set[str]]:
                         continue
                     occurrences += 1
                     cid = m.group(1)
-                    if cid in original:
-                        overridden.add(cid)
-                        continue
-                    original[cid] = {
+                    meta = {
                         "id": cid,
                         "body": body,
                         "source_order": src["order"],
@@ -269,11 +286,20 @@ def scan_definitions(sources: list[dict]) -> tuple[dict[str, dict], set[str]]:
                         "source_name": src["name"],
                         "path": rel,
                     }
+                    if cid not in original:
+                        original[cid] = meta
+                    if cid in source_versions:
+                        same_source_duplicates += 1
+                    source_versions[cid] = meta
+        versions.extend(source_versions.values())
+    by_id: dict[str, int] = collections.Counter(v["id"] for v in versions)
+    multi_version_ids = sum(1 for n in by_id.values() if n > 1)
     log(
         f"Scan: {files_scanned} files, {occurrences} definitions, {len(original)} unique IDs; "
-        f"ignored later redefinitions of {len(overridden)} IDs, {time.time()-t0:.1f}s"
+        f"{len(versions)} source-version entries ({multi_version_ids} IDs have multiple mod versions; "
+        f"{same_source_duplicates} same-source duplicates collapsed), {time.time()-t0:.1f}s"
     )
-    return original, overridden
+    return versions, original
 
 
 def localization_file_list(sources: list[dict]) -> list[tuple[int, int, str, str, int]]:
@@ -303,12 +329,12 @@ def localization_file_list(sources: list[dict]) -> list[tuple[int, int, str, str
 
 
 class SourceLocalization:
-    """Localisation attributed to the original source, not to later overrides.
+    """Localisation looked up from the source version that owns a definition.
 
     Base-game localisation is available as the shared vocabulary layer (resource
-    names, concept variables).  For a mod-original civic only that original mod's
-    own localisation may add or override keys.  Later translation patches, forks
-    and override mods are deliberately not consulted.
+    names, concept variables).  For an add version from one source mod, only that
+    mod's own localisation and the base vocabulary are consulted.  Another mod's
+    translation or override text is not merged into that version.
     """
 
     def __init__(self, sources: list[dict], needed_source_idxs: set[int]):
@@ -337,7 +363,7 @@ class SourceLocalization:
             scanned += 1
             total += n
         log(
-            f"Localisation (original sources only): scanned {scanned} files, loaded {total} entries "
+            f"Localisation (per-source overlays): scanned {scanned} files, loaded {total} entries "
             f"from base + {len({idx for idx, _lang in self.overlays})} source overlays, {time.time()-t0:.1f}s"
         )
 
@@ -879,9 +905,14 @@ def detect_game_dir() -> Path:
     )
 
 
+def add_trigger_name(entry: dict) -> str:
+    """Unique scripted-trigger name for one (source, civic ID) version."""
+    return f"{TRIGGER_PREFIX}add_civic_s{entry['source_idx']}_{entry['id']}"
+
+
 def build_trigger_summary(group: dict) -> list[str]:
     if group["action"] == "add":
-        return trigger_or([f"{TRIGGER_PREFIX}add_civic_{e['id']}" for e in group["entries"]])
+        return trigger_or([add_trigger_name(e) for e in group["entries"]])
     return trigger_or([f"has_civic = {e['id']}" for e in group["entries"]])
 
 
@@ -893,6 +924,11 @@ def main() -> int:
         default=None,
         help="Stellaris install directory; auto-detected from Steam when omitted",
     )
+    ap.add_argument(
+        "--include-local-sources",
+        action="store_true",
+        help="Also include non-Workshop local mods (excluded by default)",
+    )
     args = ap.parse_args()
 
     docs_root = Path(args.docs_dir)
@@ -903,40 +939,43 @@ def main() -> int:
     if not game_dir.is_dir():
         raise FileNotFoundError(f"game directory not found: {game_dir}")
 
-    sources, enabled_count, warnings = load_sources(docs_root, game_dir)
+    sources, enabled_count, warnings, excluded_local = load_sources(
+        docs_root, game_dir, include_local=args.include_local_sources
+    )
     for w in warnings:
         log("NOTE " + w)
-    log(f"Active sources: base + {len(sources)-1} enabled mods (dlc_load entries: {enabled_count})")
+    log(
+        f"Active sources: base + {len(sources)-1} included mods "
+        f"(dlc_load entries: {enabled_count}; local excluded: {len(excluded_local)})"
+    )
     for src in sources:
         if src["missing_dependencies"]:
             log(f"WARNING source {src['name']} missing dependencies: {', '.join(src['missing_dependencies'])}")
 
-    defs, overridden_ids = scan_definitions(sources)
-    needed_source_idxs = {entry["source_idx"] for entry in defs.values()}
+    versions, originals = scan_definition_versions(sources)
+    needed_source_idxs = {entry["source_idx"] for entry in versions}
     loc = SourceLocalization(sources, needed_source_idxs)
 
     loader = InlineLoader(sources)
-    all_entries: list[dict] = []
-    dummy_entries: list[dict] = []
+    version_entries: list[dict] = []
     skipped_add: list[dict] = []
-    dummy_count = 0
-    for i, (cid, raw_entry) in enumerate(defs.items()):
+    for raw_entry in versions:
         entry = make_entry(raw_entry, sources, loc)
         src = sources[raw_entry["source_idx"]]
         if src["missing_dependencies"]:
             raw_entry["missing_dependency_source"] = src["missing_dependencies"]
-        if entry["dummy"]:
-            dummy_count += 1
-            # Placeholder shells are never addable, but a save made before a
-            # source disabled an ID may still own that ID.  Keep them in the
-            # removal catalogue (hidden unless has_civic is true).
-            dummy_entries.append(entry)
-            continue
-        all_entries.append(entry)
-    log(f"Catalogue: {len(defs)} unique original IDs, {dummy_count} placeholders excluded, {len(all_entries)} real civics")
+        version_entries.append(entry)
+    log(
+        f"Catalogue: {len(originals)} unique IDs, {len(version_entries)} source-version entries, "
+        f"{len(version_entries) - len(originals)} extra duplicate-ID versions"
+    )
 
     add_entries: list[dict] = []
-    for entry in all_entries:
+    placeholder_versions = 0
+    for entry in version_entries:
+        if entry["dummy"]:
+            placeholder_versions += 1
+            continue
         included, reason, trigger_body = compile_add(entry, loader)
         if included:
             entry["add_trigger_body"] = trigger_body
@@ -951,7 +990,13 @@ def main() -> int:
             })
     log(f"Add menu: {len(add_entries)} compiled candidates; {len(skipped_add)} real civics not statically addable/supported")
 
-    remove_entries = list(all_entries) + dummy_entries
+    remove_entries: list[dict] = []
+    remove_placeholders = 0
+    for raw_entry in originals.values():
+        entry = make_entry(raw_entry, sources, loc)
+        if entry["dummy"]:
+            remove_placeholders += 1
+        remove_entries.append(entry)
     add_groups = make_groups(add_entries, sources, "add")
     remove_groups = make_groups(remove_entries, sources, "remove")
 
@@ -1065,7 +1110,7 @@ def main() -> int:
 
     # ---- generated scripted triggers -----------------------------------
     for e in add_entries:
-        out.add_trigger(f"{TRIGGER_PREFIX}add_civic_{e['id']}", e["add_trigger_body"])
+        out.add_trigger(add_trigger_name(e), e["add_trigger_body"])
     for g in add_groups:
         out.add_trigger(g["summary_trigger"], build_trigger_summary(g))
     for g in remove_groups:
@@ -1147,7 +1192,7 @@ def main() -> int:
                     if cd not in out.loc["zh"]:
                         out.add_loc(cd, body_z, body_e)
                     if action == "add":
-                        trig = [f"{TRIGGER_PREFIX}add_civic_{e['id']} = yes"]
+                        trig = [f"{add_trigger_name(e)} = yes"]
                     else:
                         trig = [f"has_civic = {e['id']}"]
                     options.append(event_option(
@@ -1178,7 +1223,7 @@ def main() -> int:
                 if action == "add":
                     effect = [
                         "if = {",
-                        f"    limit = {{ {TRIGGER_PREFIX}add_civic_{cid} = yes }}",
+                        f"    limit = {{ {add_trigger_name(e)} = yes }}",
                         f"    force_add_civic = {cid}",
                         f"    country_event = {{ id = {EVENT_PREFIX}{ret} }}",
                         "}",
@@ -1292,6 +1337,8 @@ def main() -> int:
         (MOD_ROOT / "localisation" / dirname / filename).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
 
     # ---- report ---------------------------------------------------------
+    versions_by_id = collections.Counter(v["id"] for v in versions)
+    multi_version_ids = sum(1 for n in versions_by_id.values() if n > 1)
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "generator": "tools/generate_civic_manager.py",
@@ -1301,13 +1348,18 @@ def main() -> int:
         "docs_dir": "<local Stellaris user directory>",
         "enabled_mods_in_dlc_load": enabled_count,
         "sources_used": len(sources) - 1,
+        "local_sources_excluded": excluded_local,
         "counts": {
-            "original_definitions": len(defs),
-            "ids_with_ignored_overrides": len(overridden_ids),
-            "placeholder_dummy_excluded": dummy_count,
-            "real_civics": len(all_entries),
+            "unique_civic_ids": len(originals),
+            "definition_versions": len(version_entries),
+            "duplicate_id_versions": len(version_entries) - len(originals),
+            "ids_with_multiple_versions": multi_version_ids,
+            "placeholder_versions": placeholder_versions,
+            "real_definition_versions": len(version_entries) - placeholder_versions,
             "add_menu_entries": len(add_entries),
             "remove_menu_entries": len(remove_entries),
+            "remove_real_ids": len(remove_entries) - remove_placeholders,
+            "remove_placeholder_ids": remove_placeholders,
             "add_skipped": len(skipped_add),
             "add_hub_pages": len(add_plan["hub_pages"]),
             "add_source_pages": add_plan["list_pages"],
@@ -1327,14 +1379,21 @@ def main() -> int:
                 "name": s["name"],
                 "dependencies": s["dependencies"],
                 "missing_dependencies": s["missing_dependencies"],
-                "real_civics": sum(1 for e in all_entries if e["source_idx"] == s["idx"]),
+                "definition_versions": sum(1 for e in version_entries if e["source_idx"] == s["idx"]),
                 "add_candidates": sum(1 for e in add_entries if e["source_idx"] == s["idx"]),
                 "remove_candidates": sum(1 for e in remove_entries if e["source_idx"] == s["idx"]),
             }
             for s in sources
         ],
         "add_entries": [
-            {"id": e["id"], "name_zh": e["name_zh"], "name_en": e["name_en"], "source": e["source_name"]}
+            {
+                "id": e["id"],
+                "name_zh": e["name_zh"],
+                "name_en": e["name_en"],
+                "source": e["source_name"],
+                "source_idx": e["source_idx"],
+                "trigger": add_trigger_name(e),
+            }
             for e in add_entries
         ],
         "remove_entries": [
@@ -1359,11 +1418,11 @@ def main() -> int:
         "",
         f"- 生成时间（UTC）：{report['generated_at_utc']}",
         "- 游戏目录：本地读取（路径不写入公开报告）",
-        f"- 当前启用来源：本体 + {len(sources)-1} 个 mod（`dlc_load.json` 共 {enabled_count} 条）",
-        f"- 唯一 civic ID（使用最早原始定义）：**{len(defs)}**；被忽略的后续覆盖：**{len(overridden_ids)}** 个 ID",
-        f"- 占位空壳：**{dummy_count}**；真实国是：**{len(all_entries)}**",
-        f"- 添加菜单候选：**{len(add_entries)}**；添加菜单跳过：**{len(skipped_add)}**",
-        f"- 移除菜单候选：**{len(remove_entries)}**（{len(all_entries)} 个真实国是 + {dummy_count} 个占位壳；仅当该存档实际拥有时才显示）",
+        f"- 当前启用来源：本体 + {len(sources)-1} 个纳入生成的 mod（`dlc_load.json` 共 {enabled_count} 条；排除本地来源 {len(excluded_local)} 个）",
+        f"- 唯一 civic ID：**{len(originals)}**；来源版本记录：**{len(version_entries)}**；多版本 ID：**{multi_version_ids}** 个（额外版本 {len(version_entries)-len(originals)} 条）",
+        f"- 占位空壳版本：**{placeholder_versions}**；真实定义版本：**{len(version_entries)-placeholder_versions}**",
+        f"- 添加菜单候选（按版本）：**{len(add_entries)}**；添加菜单跳过（真实版本）：**{len(skipped_add)}**",
+        f"- 移除菜单候选（按唯一 ID）：**{len(remove_entries)}**（{len(remove_entries)-remove_placeholders} 个真实国是 + {remove_placeholders} 个占位壳）",
         f"- 移除菜单中带警告：通常不可移除 **{sum(1 for e in remove_entries if e['removal_warning'] == 'hard_no')}**，通常移除受条件限制 **{sum(1 for e in remove_entries if e['removal_warning'] == 'conditional')}**",
         f"- 生成事件数：{len(out.event_ids)}；生成运行时触发器数：{len(out.triggers)}",
         "",
@@ -1378,9 +1437,11 @@ def main() -> int:
         "",
         "## 说明",
         "",
+        "- 同一 civic ID 被多个公开 mod 定义时，每个 mod 的版本分开收录；规则、条件与文本来自该版本自己的来源。",
+        "- 本地非 Workshop 来源（例如自用 mod）默认从定义、文本、菜单和统计中全部排除，可用 `--include-local-sources` 显式包含。",
         "- 添加菜单只收录能安全转换成运行时普通触发器的国是。无法识别的政府要求写法会被跳过，而不是冒险显示。",
         "- 缺失硬依赖的来源整页从添加菜单排除；DLC 与政体等条件仍在每个国是的 `playable` / `potential` / `possible` 中逐项实时判断。",
-        "- 移除菜单不依赖添加规则；它按 `has_civic` 判断实际拥有，并允许强制移除通常不可移除的国是。",
+        "- 移除菜单不依赖添加规则；它按 `has_civic` 判断实际拥有，并且每个 civic ID 只列一次（取最早来源的定义），避免同一个已拥有国是重复出现。",
         "- 本工具不检查、不扣除国是点数，也不检查 `cost`、槽位余量。",
         "- 本报告只描述生成时的启用 playset；换 mod、禁 mod 或更新定义后需要重新生成。",
         "",
