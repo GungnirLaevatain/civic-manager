@@ -2,8 +2,10 @@
 """Generate the data for Civic Manager from the current Stellaris playset.
 
 The generated mod never hard-codes a save game or a current civic list.  It
-scans the effective definitions of every enabled civic source, compiles each
-civic's government rules into runtime scripted triggers, and writes two
+scans every enabled civic source and uses the earliest original definition of
+each civic ID for its rules, description and source attribution.  Later
+overrides (patches, translation mods, local forks) are ignored.  It compiles
+each civic's government rules into runtime scripted triggers and writes two
 decision-driven, source-paged menus.
 
 Run this again after enabling/disabling mods or after a source mod changes its
@@ -13,12 +15,10 @@ from __future__ import annotations
 
 import argparse
 import collections
-import hashlib
 import json
 import os
 import re
 import sys
-import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -218,8 +218,15 @@ def load_sources(docs_root: Path, game_dir: Path) -> tuple[list[dict], int, list
     return sources, len(enabled), warnings
 
 
-def scan_definitions(sources: list[dict]) -> dict[str, dict]:
-    effective: dict[str, dict] = {}
+def scan_definitions(sources: list[dict]) -> tuple[dict[str, dict], set[str]]:
+    """Keep the FIRST definition of each civic ID, not the last override.
+
+    The civic's rules, conditions and source attribution all come from the
+    original defining source.  Later compatibility patches, balance overrides
+    and local forks are recorded as ignored redefinitions.
+    """
+    original: dict[str, dict] = {}
+    overridden: set[str] = set()
     occurrences = 0
     files_scanned = 0
     t0 = time.time()
@@ -250,7 +257,10 @@ def scan_definitions(sources: list[dict]) -> dict[str, dict]:
                         continue
                     occurrences += 1
                     cid = m.group(1)
-                    effective[cid] = {
+                    if cid in original:
+                        overridden.add(cid)
+                        continue
+                    original[cid] = {
                         "id": cid,
                         "body": body,
                         "source_order": src["order"],
@@ -259,8 +269,11 @@ def scan_definitions(sources: list[dict]) -> dict[str, dict]:
                         "source_name": src["name"],
                         "path": rel,
                     }
-    log(f"Scan: {files_scanned} files, {occurrences} definitions, {len(effective)} effective IDs, {time.time()-t0:.1f}s")
-    return effective
+    log(
+        f"Scan: {files_scanned} files, {occurrences} definitions, {len(original)} unique IDs; "
+        f"ignored later redefinitions of {len(overridden)} IDs, {time.time()-t0:.1f}s"
+    )
+    return original, overridden
 
 
 def localization_file_list(sources: list[dict]) -> list[tuple[int, int, str, str, int]]:
@@ -289,77 +302,83 @@ def localization_file_list(sources: list[dict]) -> list[tuple[int, int, str, str
     return rows
 
 
-def load_localization(sources: list[dict], cache_dir: Path, rebuild: bool = False) -> tuple[dict[str, str], dict[str, str], list[str]]:
-    notes: list[str] = []
-    files = localization_file_list(sources)
-    # mtime is intentionally part of the cache signature so editing a source's
-    # localisation invalidates the cache.
-    sig_items = []
-    for order, idx, path, lang, size in files:
-        st = os.stat(path)
-        sig_items.append([order, lang, path, size, st.st_mtime_ns])
-    raw_sig = hashlib.sha256(json.dumps(sig_items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")).hexdigest()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    sig_file = cache_dir / "loc_signature.json"
-    zh_file = cache_dir / "loc_zh.json"
-    en_file = cache_dir / "loc_en.json"
-    maps: dict[str, dict[str, str]] = {"zh": {}, "en": {}}
-    use_cache = False
-    if not rebuild and sig_file.is_file() and zh_file.is_file() and en_file.is_file():
-        try:
-            old = json.loads(read_text(str(sig_file)))
-            use_cache = old.get("signature") == raw_sig
-        except Exception:
-            use_cache = False
-    if use_cache:
+class SourceLocalization:
+    """Localisation attributed to the original source, not to later overrides.
+
+    Base-game localisation is available as the shared vocabulary layer (resource
+    names, concept variables).  For a mod-original civic only that original mod's
+    own localisation may add or override keys.  Later translation patches, forks
+    and override mods are deliberately not consulted.
+    """
+
+    def __init__(self, sources: list[dict], needed_source_idxs: set[int]):
+        self.base: dict[str, dict[str, str]] = {"zh": {}, "en": {}}
+        self.overlays: dict[tuple[int, str], dict[str, str]] = {}
+        allowed = set(needed_source_idxs)
+        allowed.add(0)  # base game
         t0 = time.time()
-        maps["zh"] = json.loads(read_text(str(zh_file)))
-        maps["en"] = json.loads(read_text(str(en_file)))
-        log(f"Localisation: cache hit ({len(maps['zh'])} zh, {len(maps['en'])} en keys), {time.time()-t0:.1f}s")
-        return maps["zh"], maps["en"], notes
+        files = localization_file_list(sources)
+        scanned = 0
+        total = 0
+        for _order, idx, path, lang, _size in files:
+            if idx not in allowed:
+                continue
+            try:
+                txt = read_text(path)
+            except OSError:
+                continue
+            target = self.base[lang] if idx == 0 else self.overlays.setdefault((idx, lang), {})
+            n = 0
+            for line in txt.splitlines():
+                m = LOC_LINE_RE.match(line)
+                if m:
+                    target[m.group(1)] = m.group(2)
+                    n += 1
+            scanned += 1
+            total += n
+        log(
+            f"Localisation (original sources only): scanned {scanned} files, loaded {total} entries "
+            f"from base + {len({idx for idx, _lang in self.overlays})} source overlays, {time.time()-t0:.1f}s"
+        )
 
-    t0 = time.time()
-    total = 0
-    for order, idx, path, lang, _size in files:
-        try:
-            txt = read_text(path)
-        except OSError:
-            continue
-        lines = txt.splitlines()
-        n = 0
-        target = maps[lang]
-        for line in lines:
-            m = LOC_LINE_RE.match(line)
-            if m:
-                target[m.group(1)] = m.group(2)
-                n += 1
-        total += n
-    json_dump(sig_file, {"version": 1, "signature": raw_sig, "files": len(files)})
-    json_dump(zh_file, maps["zh"])
-    json_dump(en_file, maps["en"])
-    log(f"Localisation: scanned {len(files)} files, loaded {total} entries ({len(maps['zh'])} zh, {len(maps['en'])} en keys), {time.time()-t0:.1f}s")
-    return maps["zh"], maps["en"], notes
+    def _lookup(self, key: str, lang: str, source_idx: int) -> str | None:
+        other = "en" if lang == "zh" else "zh"
+        if source_idx != 0:
+            layer = self.overlays.get((source_idx, lang))
+            if layer is not None and key in layer:
+                return layer[key]
+        if key in self.base[lang]:
+            return self.base[lang][key]
+        if source_idx != 0:
+            layer = self.overlays.get((source_idx, other))
+            if layer is not None and key in layer:
+                return layer[key]
+        if key in self.base[other]:
+            return self.base[other][key]
+        return None
 
+    def _resolve(self, text: str, lang: str, source_idx: int, seen: tuple[str, ...], depth: int) -> str:
+        if depth > 14:
+            return text
 
-def resolve_loc_raw(raw: str | None, primary: dict[str, str], secondary: dict[str, str], seen: tuple[str, ...] = (), depth: int = 0) -> str:
-    if raw is None:
-        return ""
-    text = str(raw)
-    if depth > 14:
-        return text
+        def repl(m: re.Match[str]) -> str:
+            key = m.group(1)
+            if key in seen:
+                return m.group(0)
+            val = self._lookup(key, lang, source_idx)
+            if val is None:
+                return m.group(0)
+            return self._resolve(val, lang, source_idx, seen + (key,), depth + 1)
 
-    def repl(m: re.Match[str]) -> str:
-        key = m.group(1)
-        if key in seen:
-            return m.group(0)
-        val = primary.get(key)
-        if val is None:
-            val = secondary.get(key)
-        if val is None:
-            return m.group(0)
-        return resolve_loc_raw(val, primary, secondary, seen + (key,), depth + 1)
+        return VAR_RE.sub(repl, str(text))
 
-    return VAR_RE.sub(repl, text)
+    def text(self, key: str | None, lang: str, source_idx: int) -> str:
+        if not key:
+            return ""
+        raw = self._lookup(key, lang, source_idx)
+        if raw is None:
+            return ""
+        return clean_localized(self._resolve(raw, lang, source_idx, (key,), 1))
 
 
 def clean_localized(text: str) -> str:
@@ -396,13 +415,6 @@ def rule_has_comparison_operator(text: str) -> bool:
     return bool(re.search(r"<=|>=|!=|[<>]", no_strings))
 
 
-def loc_text(key: str | None, lang: str, zh: dict[str, str], en: dict[str, str], seen: tuple[str, ...] = ()) -> str:
-    if not key:
-        return ""
-    raw = resolve_loc_raw(zh.get(key) if lang == "zh" else en.get(key), zh if lang == "zh" else en, en if lang == "zh" else zh, seen)
-    return clean_localized(raw)
-
-
 def choose_localized(zh_text: str, en_text: str, lang: str, fallback: str) -> str:
     if lang == "zh":
         if CJK_RE.search(zh_text):
@@ -437,12 +449,13 @@ def fallback_description(entry: dict, lang: str) -> str:
     return head + "\n" + LABELS["desc_no_modifier"][0 if lang == "zh" else 1]
 
 
-def make_entry(raw_entry: dict, sources: list[dict], zh: dict[str, str], en: dict[str, str]) -> dict:
+def make_entry(raw_entry: dict, sources: list[dict], loc: SourceLocalization) -> dict:
     cid = raw_entry["id"]
+    source_idx = raw_entry["source_idx"]
     body = raw_entry["body"]
     fm = field_map(body)
-    name_z = loc_text(cid, "zh", zh, en)
-    name_e = loc_text(cid, "en", zh, en)
+    name_z = loc.text(cid, "zh", source_idx)
+    name_e = loc.text(cid, "en", source_idx)
     name_z = re.sub(r"\s+", " ", name_z).strip()
     name_e = re.sub(r"\s+", " ", name_e).strip()
 
@@ -457,8 +470,8 @@ def make_entry(raw_entry: dict, sources: list[dict], zh: dict[str, str], en: dic
     desc_z = ""
     desc_e = ""
     for k in desc_keys:
-        dz = loc_text(k, "zh", zh, en)
-        de = loc_text(k, "en", zh, en)
+        dz = loc.text(k, "zh", source_idx)
+        de = loc.text(k, "en", source_idx)
         if dz or de:
             desc_z, desc_e = dz, de
             break
@@ -880,13 +893,10 @@ def main() -> int:
         default=None,
         help="Stellaris install directory; auto-detected from Steam when omitted",
     )
-    ap.add_argument("--cache-dir", default=os.path.join(tempfile.gettempdir(), "civic_manager_tools_cache"))
-    ap.add_argument("--rebuild-loc-cache", action="store_true")
     args = ap.parse_args()
 
     docs_root = Path(args.docs_dir)
     game_dir = Path(args.game_dir) if args.game_dir else detect_game_dir()
-    cache_dir = Path(args.cache_dir)
     t_start = time.time()
     if not (docs_root / "dlc_load.json").is_file():
         raise FileNotFoundError(f"dlc_load.json not found under {docs_root}")
@@ -901,8 +911,9 @@ def main() -> int:
         if src["missing_dependencies"]:
             log(f"WARNING source {src['name']} missing dependencies: {', '.join(src['missing_dependencies'])}")
 
-    defs = scan_definitions(sources)
-    zh_map, en_map, _loc_notes = load_localization(sources, cache_dir, args.rebuild_loc_cache)
+    defs, overridden_ids = scan_definitions(sources)
+    needed_source_idxs = {entry["source_idx"] for entry in defs.values()}
+    loc = SourceLocalization(sources, needed_source_idxs)
 
     loader = InlineLoader(sources)
     all_entries: list[dict] = []
@@ -910,7 +921,7 @@ def main() -> int:
     skipped_add: list[dict] = []
     dummy_count = 0
     for i, (cid, raw_entry) in enumerate(defs.items()):
-        entry = make_entry(raw_entry, sources, zh_map, en_map)
+        entry = make_entry(raw_entry, sources, loc)
         src = sources[raw_entry["source_idx"]]
         if src["missing_dependencies"]:
             raw_entry["missing_dependency_source"] = src["missing_dependencies"]
@@ -922,7 +933,7 @@ def main() -> int:
             dummy_entries.append(entry)
             continue
         all_entries.append(entry)
-    log(f"Catalogue: {len(defs)} effective, {dummy_count} placeholders excluded, {len(all_entries)} real civics")
+    log(f"Catalogue: {len(defs)} unique original IDs, {dummy_count} placeholders excluded, {len(all_entries)} real civics")
 
     add_entries: list[dict] = []
     for entry in all_entries:
@@ -1284,14 +1295,15 @@ def main() -> int:
     report = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "generator": "tools/generate_civic_manager.py",
-        # Reports are committed to the public source repository.  Do not write
-        # the maintainer's Windows user name or local drive layout into them.
+        # Reports are local-only and ignored by git.  Still avoid writing any
+        # Windows user name or local drive layout into them.
         "game_dir": "<local game directory>",
         "docs_dir": "<local Stellaris user directory>",
         "enabled_mods_in_dlc_load": enabled_count,
         "sources_used": len(sources) - 1,
         "counts": {
-            "effective_definitions": len(defs),
+            "original_definitions": len(defs),
+            "ids_with_ignored_overrides": len(overridden_ids),
             "placeholder_dummy_excluded": dummy_count,
             "real_civics": len(all_entries),
             "add_menu_entries": len(add_entries),
@@ -1348,7 +1360,8 @@ def main() -> int:
         f"- 生成时间（UTC）：{report['generated_at_utc']}",
         "- 游戏目录：本地读取（路径不写入公开报告）",
         f"- 当前启用来源：本体 + {len(sources)-1} 个 mod（`dlc_load.json` 共 {enabled_count} 条）",
-        f"- 有效 civic 定义：**{len(defs)}**；占位空壳：**{dummy_count}**；真实国是：**{len(all_entries)}**",
+        f"- 唯一 civic ID（使用最早原始定义）：**{len(defs)}**；被忽略的后续覆盖：**{len(overridden_ids)}** 个 ID",
+        f"- 占位空壳：**{dummy_count}**；真实国是：**{len(all_entries)}**",
         f"- 添加菜单候选：**{len(add_entries)}**；添加菜单跳过：**{len(skipped_add)}**",
         f"- 移除菜单候选：**{len(remove_entries)}**（{len(all_entries)} 个真实国是 + {dummy_count} 个占位壳；仅当该存档实际拥有时才显示）",
         f"- 移除菜单中带警告：通常不可移除 **{sum(1 for e in remove_entries if e['removal_warning'] == 'hard_no')}**，通常移除受条件限制 **{sum(1 for e in remove_entries if e['removal_warning'] == 'conditional')}**",
