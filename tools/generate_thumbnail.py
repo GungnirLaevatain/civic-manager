@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the 1024x1024 Stellaris Workshop / launcher thumbnail.
 
-The artwork is procedural: a deep-space background, a gold "civic appointments"
+The artwork is procedural: a deep-space background, a gold "civic management"
 seal with a balance scale, and plus/minus tokens for adding and removing civics.
 It uses only fonts installed with Windows (Microsoft YaHei and Bahnschrift) and
 Pillow + NumPy, so it can be regenerated without any external assets.
@@ -346,13 +346,13 @@ def render() -> Image.Image:
     draw_emblem(base)
 
     eyebrow = font(FONT_LATIN, 28)
-    draw_tracked(base, "CIVIC APPOINTMENTS BUREAU", eyebrow, (512, 88), (214, 186, 127, 226), tracking=5.2)
+    draw_tracked(base, "CIVIC MANAGEMENT", eyebrow, (512, 88), (214, 186, 127, 226), tracking=5.2)
 
-    title_font = font(FONT_BOLD_CN, 168)
-    gradient_text(base, "国是任免局", title_font, (512, 704), (255, 244, 219), (208, 165, 88), tracking=9.0)
+    title_font = font(FONT_BOLD_CN, 200)
+    gradient_text(base, "国是管理", title_font, (512, 704), (255, 244, 219), (208, 165, 88), tracking=12.0)
 
     sub_font = font(FONT_CN, 38)
-    draw_tracked(base, "国民理念 · 运行时任免", sub_font, (512, 842), (154, 193, 195, 235), tracking=4.4)
+    draw_tracked(base, "国民理念 · 运行时管理", sub_font, (512, 842), (154, 193, 195, 235), tracking=4.4)
 
     draw_frame_and_rules(base)
     footer = font(FONT_LATIN, 20)
