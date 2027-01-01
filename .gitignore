@@ -1,0 +1,14 @@
+# Python / generator caches
+__pycache__/
+*.py[cod]
+*.pyo
+tools/_cache/
+tools/report/
+
+# Local editor and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.tmp
+*.bak
