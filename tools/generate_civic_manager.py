@@ -1014,8 +1014,8 @@ def main() -> int:
         out.add_global_loc(name)
     out.add_loc(
         "cm_bureau_decision_add",
-        "国是任免局 · 添加国是",
-        "Civic Appointments Bureau · Add a Civic",
+        "国是管理 · 添加国是",
+        "Civic Management · Add a Civic",
     )
     out.add_loc(
         "cm_bureau_decision_add_desc",
@@ -1034,8 +1034,8 @@ def main() -> int:
     )
     out.add_loc(
         "cm_bureau_decision_remove",
-        "国是任免局 · 移除国是",
-        "Civic Appointments Bureau · Remove a Civic",
+        "国是管理 · 移除国是",
+        "Civic Management · Remove a Civic",
     )
     out.add_loc(
         "cm_bureau_decision_remove_desc",
@@ -1123,10 +1123,10 @@ def main() -> int:
             title_key = f"cm_bureau_{action}_hub_p{page['number']}_title"
             desc_key = f"cm_bureau_{action}_hub_p{page['number']}_desc"
             if action == "add":
-                zh = f"国是任免局 · 添加国是（第 {page['number']} / {total} 页）"
+                zh = f"国是管理 · 添加国是（第 {page['number']} / {total} 页）"
                 en = f"Add a Civic · Source List (Page {page['number']} of {total})"
             else:
-                zh = f"国是任免局 · 移除国是（第 {page['number']} / {total} 页）"
+                zh = f"国是管理 · 移除国是（第 {page['number']} / {total} 页）"
                 en = f"Remove a Civic · Source List (Page {page['number']} of {total})"
             out.add_loc(title_key, zh, en)
             out.add_loc(desc_key, LABELS[hub_desc_label][0], LABELS[hub_desc_label][1])
